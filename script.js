@@ -11,6 +11,7 @@ const WISP_SERVERS = window.SITE_CONFIG?.wispServers ?? [
     { name: "Flow Works", url: "wss://wisp.flow-works.me/" },
     { name: "Riley Wisp", url: "wss://wisp.ryzenmn.us/wisp/" },
     { name: "Alu Wisp", url: "wss://aluu.xyz/wisp/" },
+    { name: "Reeyuki Wisp", url: "wss://hurt-agata-liventcord-api-7072e9a6.koyeb.app/" },
 ];
 
 // Transport fallback chain. Epoxy (fast TLS) first, libcurl second — both
@@ -172,8 +173,6 @@ async function pingWispServer(url, timeout = 2000) {
 async function findBestWispServer(servers, currentUrl) {
     if (!servers || servers.length === 0) return currentUrl;
 
-    const preferred = getSetting("transport", "auto");
-    // When user pinned a transport, still pick best server via ping.
     const results = await Promise.all(
         servers.map(s => pingWispServer(s.url, 2000))
     );
@@ -200,10 +199,10 @@ async function initializeWithBestServer() {
     }
 
     const currentUrl = localStorage.getItem("proxServer") || DEFAULT_WISP;
-    
+
     // Check if current server is working, if not find a better one
     const currentCheck = await pingWispServer(currentUrl, 2000);
-    
+
     if (currentCheck.success) {
         console.log("Init: Current server is working:", currentUrl, currentCheck.latency + "ms");
         return;
@@ -212,7 +211,7 @@ async function initializeWithBestServer() {
     // Current server is bad, find the fastest working server
     console.log("Init: Current server not responding, finding better server...");
     const best = await findBestWispServer(allServers, currentUrl);
-    
+
     if (best && best !== currentUrl) {
         console.log("Init: Auto-switching to faster server:", best);
         localStorage.setItem("proxServer", best);
@@ -345,6 +344,61 @@ function updateConnectionStatus(state, latencyMs) {
 }
 
 // =====================================================
+// SERVICE WORKER HELPERS
+// =====================================================
+let swRegistration = null;
+
+// Register sw.js. Runs FIRST at startup so other failures (CDN down,
+// transport failure, etc.) can never prevent the worker from registering.
+async function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) {
+        throw new Error("Service workers are not supported in this browser (or the page is not on HTTPS).");
+    }
+    const base = getBasePath();
+    let reg;
+    try {
+        reg = await navigator.serviceWorker.register(base + 'sw.js', {
+            scope: base,
+            updateViaCache: 'none',
+        });
+    } catch (err) {
+        throw new Error(`sw.js failed to register at ${base}sw.js: ${err?.message || err}`);
+    }
+
+    // Don't wait forever on .ready
+    await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((_, rej) => setTimeout(() => rej(new Error("Service worker never activated (check DevTools > Application > Service Workers).")), 10000)),
+    ]);
+    swRegistration = reg;
+    return reg;
+}
+
+// Post to whichever worker is available. controller is null on the very
+// first page load, so fall back to the registration's workers.
+function postToSw(msg) {
+    const reg = swRegistration;
+    const sw = navigator.serviceWorker.controller || reg?.active || reg?.waiting || reg?.installing;
+    try { sw?.postMessage(msg); } catch (e) { console.warn("SW postMessage failed:", e); }
+}
+
+function buildSwConfig() {
+    return {
+        type: "config",
+        wispurl: localStorage.getItem("proxServer") ?? DEFAULT_WISP,
+        servers: getAllWispServers(),
+        autoswitch: localStorage.getItem('wispAutoswitch') !== 'false',
+        adblock: getSetting("adblock", true),
+        transport: getSetting("transport", "auto"),
+    };
+}
+
+// Push current prefs to the service worker (adblock, transport, servers).
+function syncSwConfig() {
+    postToSw(buildSwConfig());
+}
+
+// =====================================================
 // INITIALIZATION
 // =====================================================
 async function getSharedScramjet() {
@@ -355,7 +409,7 @@ async function getSharedScramjet() {
     }
     const basePath = getBasePath();
     const { ScramjetController } = $scramjetLoadController();
-    
+
     sharedScramjet = new ScramjetController({
         prefix: basePath + "scramjet/",
         files: {
@@ -383,16 +437,16 @@ async function getSharedScramjet() {
             "netflix\\.com": { serviceworkers: false },
         },
     });
-    
+
     try {
         await sharedScramjet.init();
     } catch (err) {
-        // Handle IndexedDB schema errors by clearing cache and retrying
+        // Handle IndexedDB schema errors by clearing cache and retrying (once)
         const msg = String(err?.message || "");
-        if (msg.includes('IDBDatabase') || msg.includes('object stores')) {
+        if ((msg.includes('IDBDatabase') || msg.includes('object stores')) && !getSharedScramjet._retried) {
+            getSharedScramjet._retried = true;
             console.warn('Scramjet IndexedDB error, clearing cache and retrying...');
-            
-            // Clear IndexedDB for Scramjet
+
             try {
                 const dbNames = ['scramjet-data', 'scrambase', 'ScramjetData'];
                 for (const dbName of dbNames) {
@@ -403,14 +457,16 @@ async function getSharedScramjet() {
             } catch (clearErr) {
                 console.warn('Failed to clear IndexedDB:', clearErr);
             }
-            
-            // Reset shared instance and retry
+
+            // Give the deletes a moment, reset shared instance and retry
+            await new Promise(r => setTimeout(r, 300));
             sharedScramjet = null;
             return getSharedScramjet();
         }
+        sharedScramjet = null;
         throw err;
     }
-    
+
     return sharedScramjet;
 }
 
@@ -424,7 +480,7 @@ async function getSharedConnection() {
 
     const basePath = getBasePath();
     const wispUrl = localStorage.getItem("proxServer") ?? DEFAULT_WISP;
-    
+
     sharedConnection = new BareMux.BareMuxConnection(basePath + "bareworker.js");
     await setTransportWithFallback(sharedConnection, wispUrl);
     sharedConnectionReady = true;
@@ -440,9 +496,9 @@ async function reconnectTransport(newWispUrl) {
         if (sharedConnection) {
             await setTransportWithFallback(sharedConnection, wispUrl);
         }
-        navigator.serviceWorker.controller?.postMessage({ type: "config", wispurl: wispUrl });
+        postToSw({ type: "config", wispurl: wispUrl });
         // Also tell the SW to drop its cached Bare client so it reconnects.
-        navigator.serviceWorker.controller?.postMessage({ type: "reconnect", wispurl: wispUrl });
+        postToSw({ type: "reconnect", wispurl: wispUrl });
         updateConnectionStatus("online", null);
         return true;
     } catch (err) {
@@ -778,19 +834,6 @@ function shortcutHandler(e) {
     }
 }
 
-// Push current prefs to the service worker (adblock, transport, servers).
-function syncSwConfig() {
-    const msg = {
-        type: "config",
-        wispurl: localStorage.getItem("proxServer") || DEFAULT_WISP,
-        servers: getAllWispServers(),
-        autoswitch: localStorage.getItem('wispAutoswitch') !== 'false',
-        adblock: getSetting("adblock", true),
-        transport: getSetting("transport", "auto"),
-    };
-    navigator.serviceWorker.controller?.postMessage(msg);
-}
-
 // =====================================================
 // TAB MANAGEMENT
 // =====================================================
@@ -830,7 +873,7 @@ function createTab(makeActive = true) {
             tab.title = "Browsing";
             tab.favicon = null;
         }
-        
+
         updateTabsUI();
         updateAddressBar();
         updateLoadingBar(tab, 10);
@@ -888,15 +931,15 @@ function injectProxyPageBootstrap(win) {
         win.__IXL_PROXY_BOOTSTRAP__ = true;
         const originalPush = win.history.pushState;
         const originalReplace = win.history.replaceState;
-        const notify = () => win.dispatchEvent(new Event("ixl-proxy-urlchange"));
+        const fire = () => win.dispatchEvent(new Event("ixl-proxy-urlchange"));
         win.history.pushState = function (...args) {
             const result = originalPush.apply(this, args);
-            notify();
+            fire();
             return result;
         };
         win.history.replaceState = function (...args) {
             const result = originalReplace.apply(this, args);
-            notify();
+            fire();
             return result;
         };
     } catch {}
@@ -938,12 +981,12 @@ function closeTab(tabId) {
 
     const tab = tabs[idx];
     clearTimeout(tab.skipTimeout);
-    
+
     if (tab.frame?.frame) {
         tab.frame.frame.src = 'about:blank';
         tab.frame.frame.remove();
     }
-    
+
     tabs.splice(idx, 1);
 
     if (activeTabId === tabId) {
@@ -970,9 +1013,9 @@ function updateTabsUI() {
         const el = document.createElement("div");
         el.className = `tab ${tab.id === activeTabId ? "active" : ""}`;
 
-        const iconHtml = tab.loading 
+        const iconHtml = tab.loading
             ? `<div class="tab-spinner"></div>`
-            : tab.favicon 
+            : tab.favicon
                 ? `<img src="${escapeHtml(tab.favicon)}" class="tab-favicon" onerror="this.style.display='none'">`
                 : '';
 
@@ -1051,6 +1094,7 @@ function handleSubmit(url) {
 function updateLoadingBar(tab, percent) {
     if (tab.id !== activeTabId) return;
     const bar = document.getElementById("loading-bar");
+    if (!bar) return;
     bar.style.width = percent + "%";
     bar.style.opacity = percent === 100 ? "0" : "1";
     if (percent === 100) setTimeout(() => { bar.style.width = "0%"; }, 200);
@@ -1173,7 +1217,7 @@ function renderServerList() {
         <select id="cloak-select" class="settings-select"></select>
         <div class="section-title" style="margin-top:16px">Panic key</div>
         <div class="custom-input-group"><input id="panic-key" maxlength="1" value="${escapeHtml(panicKey)}"><input id="panic-url" value="${escapeHtml(panicUrl)}"></div>
-        <div class="settings-hint">Press the panic key to instantly jump to the panic URL. Right-click a bookmark to delete it.</div>
+        <div class="settings-hint">Press the panic key to instantly jump to the panic URL.</div>
         <div class="section-title" style="margin-top:16px">Browser theme</div>
         <select id="theme-select" class="settings-select"></select>
         <div class="section-title" style="margin-top:16px">Accent</div>
@@ -1267,10 +1311,10 @@ function saveCustomWisp() {
     const newServer = { name: `Custom ${customWisps.length + 1}`, url };
     customWisps.push(newServer);
     localStorage.setItem('customWisps', JSON.stringify(customWisps));
-    
+
     // Switch to the newly added server
     setWisp(url);
-    
+
     input.value = '';
 }
 
@@ -1385,90 +1429,77 @@ async function checkHashParameters() {
 // =====================================================
 // MAIN INITIALIZATION
 // =====================================================
+function showFatal(err) {
+    console.error("Initialization error:", err);
+    const msg = String(err?.message || err);
+    const loader = document.getElementById("loading");
+    if (loader) loader.style.display = "none";
+    const errBox = document.getElementById("error");
+    const errMsg = document.getElementById("error-message");
+    if (errBox) {
+        errBox.style.display = "flex";
+        if (errMsg) errMsg.textContent = msg;
+    } else {
+        document.body.insertAdjacentHTML("beforeend",
+            `<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#e4e4e7;background:#0a0a0a;z-index:99999;font-family:sans-serif"><div style="max-width:420px;text-align:center;padding:20px"><h2>Failed to start</h2><p style="color:#71717a;font-size:13px">${escapeHtml(msg)}</p><button onclick="location.reload()" style="margin-top:12px;padding:8px 16px;background:#1a1a1a;color:#e4e4e7;border:1px solid #2a2a2a;border-radius:6px;cursor:pointer">Retry</button></div></div>`);
+    }
+}
+
 document.addEventListener('DOMContentLoaded', async function () {
     try {
         if (typeof $scramjetLoadController !== "function") {
             throw new Error("Scramjet CDN failed to load ($scramjetLoadController missing).");
         }
-        // Do not make first paint wait for every configured WISP server.
+
+        // 1. Service worker FIRST — nothing else may block its registration.
+        const reg = await registerServiceWorker();
+
+        const sendConfig = () => postToSw(buildSwConfig());
+        sendConfig();
+        setTimeout(sendConfig, 500);
+        setTimeout(sendConfig, 1500);
+        navigator.serviceWorker.addEventListener('controllerchange', sendConfig);
+
+        navigator.serviceWorker.addEventListener('message', (event) => {
+            const { type, url, name, message, wispUrl, ok, latency } = event.data || {};
+            if (type === 'needConfig') {
+                // SW was restarted by the browser and lost its in-memory config.
+                sendConfig();
+            } else if (type === 'wispChanged') {
+                console.log("SW reported Wisp Change:", event.data);
+                localStorage.setItem("proxServer", url);
+                reconnectTransport(url);
+                notify('info', 'Autoswitched Proxy', `Now using ${name} because the previous server was slow or offline.`);
+            } else if (type === 'wispError') {
+                console.error("SW reported Wisp Error:", event.data);
+                updateConnectionStatus("offline", null);
+                notify('error', 'Proxy Error', message);
+            } else if (type === 'fetchStats') {
+                // Real-traffic signal from the SW: feed latency-aware routing.
+                if (wispUrl) {
+                    recordFetchResult(wispUrl, !!ok, typeof latency === "number" ? latency : 800);
+                    if (ok && document.getElementById("conn-status")) {
+                        const st = transportStats.get(wispUrl);
+                        updateConnectionStatus("online", st?.emaMs != null ? Math.round(st.emaMs) : null);
+                    }
+                }
+            } else if (type === 'pingResult') {
+                if (event.data?.url && typeof event.data?.latency === "number") {
+                    const st = transportStats.get(event.data.url);
+                    if (st && st.emaMs === null) st.emaMs = event.data.latency;
+                }
+            }
+        });
+
+        reg.update().catch(() => {});
+
+        // 2. Then everything else.
         initializeServerInBackground();
         await getSharedScramjet();
         await getSharedConnection();
 
-        if ('serviceWorker' in navigator) {
-            const reg = await navigator.serviceWorker.register(getBasePath() + 'sw.js', { scope: getBasePath() });
-
-            // Wait for SW to be ready
-            await navigator.serviceWorker.ready;
-
-            const buildSwConfig = () => ({
-                type: "config",
-                wispurl: localStorage.getItem("proxServer") ?? DEFAULT_WISP,
-                servers: getAllWispServers(),
-                autoswitch: localStorage.getItem('wispAutoswitch') !== 'false',
-                adblock: getSetting("adblock", true),
-                transport: getSetting("transport", "auto"),
-            });
-
-            // Send config to SW
-            const sendConfig = async () => {
-                const sw = reg.active || navigator.serviceWorker.controller;
-                if (sw) {
-                    const cfg = buildSwConfig();
-                    console.log("Sending config to SW:", cfg);
-                    sw.postMessage(cfg);
-                }
-            };
-
-            // Try sending immediately, then retry if needed
-            sendConfig();
-            setTimeout(sendConfig, 500);
-            setTimeout(sendConfig, 1500);
-
-            navigator.serviceWorker.addEventListener('message', (event) => {
-                const { type, url, name, message, wispUrl, ok, latency } = event.data || {};
-                if (type === 'wispChanged') {
-                    console.log("SW reported Wisp Change:", event.data);
-                    localStorage.setItem("proxServer", url);
-                    reconnectTransport(url);
-                    notify('info', 'Autoswitched Proxy', `Now using ${name} because the previous server was slow or offline.`);
-                } else if (type === 'wispError') {
-                    console.error("SW reported Wisp Error:", event.data);
-                    updateConnectionStatus("offline", null);
-                    notify('error', 'Proxy Error', message);
-                } else if (type === 'fetchStats') {
-                    // Real-traffic signal from the SW: feed latency-aware routing.
-                    if (wispUrl) {
-                        recordFetchResult(wispUrl, !!ok, typeof latency === "number" ? latency : 800);
-                        if (ok && document.getElementById("conn-status")) {
-                            const st = transportStats.get(wispUrl);
-                            updateConnectionStatus("online", st?.emaMs != null ? Math.round(st.emaMs) : null);
-                        }
-                    }
-                } else if (type === 'pingResult') {
-                    if (event.data?.url && typeof event.data?.latency === "number") {
-                        const st = transportStats.get(event.data.url);
-                        if (st && st.emaMs === null) st.emaMs = event.data.latency;
-                    }
-                }
-            });
-
-            reg.update();
-        }
-
         await initializeBrowser();
     } catch (err) {
-        console.error("Initialization error:", err);
-        const loader = document.getElementById("loading");
-        if (loader) loader.style.display = "none";
-        const errBox = document.getElementById("error");
-        const errMsg = document.getElementById("error-message");
-        if (errBox) {
-            errBox.style.display = "flex";
-            if (errMsg) errMsg.textContent = String(err?.message || err);
-        } else {
-            document.body.insertAdjacentHTML("beforeend",
-                `<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#e4e4e7;background:#0a0a0a;z-index:99999;font-family:sans-serif"><div style="max-width:420px;text-align:center;padding:20px"><h2>Failed to start</h2><p style="color:#71717a;font-size:13px">${escapeHtml(String(err?.message || err))}</p><button onclick="location.reload()" style="margin-top:12px;padding:8px 16px;background:#1a1a1a;color:#e4e4e7;border:1px solid #2a2a2a;border-radius:6px;cursor:pointer">Retry</button></div></div>`);
-        }
+        showFatal(err);
     }
 });
