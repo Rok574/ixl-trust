@@ -1,60 +1,58 @@
-
 const ADBLOCK = {
     blocked: [
-  "googlevideo.com/videoplayback",
-  "youtube.com/get_video_info",
-  "youtube.com/api/stats/ads",
-  "youtube.com/pagead",
-  "youtube.com/api/stats",
-  "youtube.com/get_midroll",
-  "youtube.com/ptracking",
-  "youtube.com/youtubei/v1/player",
-  "youtube.com/s/player",
-  "youtube.com/api/timedtext",
-  "facebook.com/ads",
-  "facebook.com/tr",
-  "fbcdn.net/ads",
-  "graph.facebook.com/ads",
-  "graph.facebook.com/pixel",
-  "ads-api.twitter.com",
-  "analytics.twitter.com",
-  "twitter.com/i/ads",
-  "ads.yahoo.com",
-  "advertising.com",
-  "adtechus.com",
-  "amazon-adsystem.com",
-  "adnxs.com",
-  "doubleclick.net",
-  "googlesyndication.com",
-  "googleadservices.com",
-  "rubiconproject.com",
-  "pubmatic.com",
-  "criteo.com",
-  "openx.net",
-  "taboola.com",
-  "outbrain.com",
-  "moatads.com",
-  "casalemedia.com",
-  "unityads.unity3d.com",
-  "/ads/",
-  "/adserver/",
-  "/banner/",
-  "/promo/",
-  "/tracking/",
-  "/beacon/",
-  "/metrics/",
-  "adsafeprotected.com",
-  "chartbeat.com",
-  "scorecardresearch.com",
-  "quantserve.com",
-  "krxd.net",
-  "demdex.net"
-]   
+        "googlevideo.com/videoplayback",
+        "youtube.com/get_video_info",
+        "youtube.com/api/stats/ads",
+        "youtube.com/pagead",
+        "youtube.com/api/stats",
+        "youtube.com/get_midroll",
+        "youtube.com/ptracking",
+        "youtube.com/youtubei/v1/player",
+        "youtube.com/s/player",
+        "youtube.com/api/timedtext",
+        "facebook.com/ads",
+        "facebook.com/tr",
+        "fbcdn.net/ads",
+        "graph.facebook.com/ads",
+        "graph.facebook.com/pixel",
+        "ads-api.twitter.com",
+        "analytics.twitter.com",
+        "twitter.com/i/ads",
+        "ads.yahoo.com",
+        "advertising.com",
+        "adtechus.com",
+        "amazon-adsystem.com",
+        "adnxs.com",
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "rubiconproject.com",
+        "pubmatic.com",
+        "criteo.com",
+        "openx.net",
+        "taboola.com",
+        "outbrain.com",
+        "moatads.com",
+        "casalemedia.com",
+        "unityads.unity3d.com",
+        "/ads/",
+        "/adserver/",
+        "/banner/",
+        "/promo/",
+        "/tracking/",
+        "/beacon/",
+        "/metrics/",
+        "adsafeprotected.com",
+        "chartbeat.com",
+        "scorecardresearch.com",
+        "quantserve.com",
+        "krxd.net",
+        "demdex.net"
+    ]
 };
 
 function isAdBlocked(url) {
-    // Substring match (case-insensitive). The old version built an anchored
-    // regex and escaped '.' AFTER expanding '*', so it never matched.
+    // Substring match (case-insensitive).
     const urlStr = String(url).toLowerCase();
     for (const pattern of ADBLOCK.blocked) {
         if (urlStr.includes(String(pattern).toLowerCase())) {
@@ -75,8 +73,26 @@ self.$scramjet = {
     }
 };
 
-importScripts("https://cdn.jsdelivr.net/gh/Destroyed12121/Staticsj@main/JS/scramjet.all.js");
-importScripts("https://cdn.jsdelivr.net/npm/@mercuryworkshop/bare-mux/dist/index.js");
+// importScripts throws synchronously on any network/CDN failure, which makes
+// the browser report the whole service worker as failed to load. Try several
+// jsDelivr mirrors so one bad edge doesn't kill registration.
+const CDN_HOSTS = ["cdn.jsdelivr.net", "fastly.jsdelivr.net", "gcore.jsdelivr.net"];
+function importFirst(label, path) {
+    let lastErr;
+    for (const host of CDN_HOSTS) {
+        const url = `https://${host}${path}`;
+        try {
+            importScripts(url);
+            return url;
+        } catch (e) {
+            lastErr = e;
+            console.warn(`SW: ${label} failed from ${host}:`, e?.message || e);
+        }
+    }
+    throw new Error(`SW: could not load ${label} from any mirror: ${lastErr?.message || lastErr}`);
+}
+importFirst("scramjet", "/gh/Destroyed12121/Staticsj@main/JS/scramjet.all.js");
+importFirst("bare-mux", "/npm/@mercuryworkshop/bare-mux@2/dist/index.js");
 
 const { ScramjetServiceWorker } = $scramjetLoadWorker();
 const scramjet = new ScramjetServiceWorker({
@@ -94,6 +110,14 @@ let wispConfig = {
     adblock: true,
     transport: "auto",
 };
+
+// Browsers kill idle service workers after ~30s, wiping wispConfig. When that
+// happens we ask any open page to resend it.
+function requestConfigFromClients() {
+    self.clients.matchAll({ includeUncontrolled: true })
+        .then(cs => cs.forEach(c => c.postMessage({ type: "needConfig" })))
+        .catch(() => {});
+}
 
 // Transport fallback chain (mirrors script.js): Epoxy first, Libcurl second.
 const SW_TRANSPORTS = [
@@ -119,7 +143,7 @@ async function swSetTransport(connection, wispUrl) {
 
 // BareMuxConnection only manages the transport — it has no .fetch().
 // Actual fetching goes through BareClient, which talks to the same
-// SharedWorker. (This was the "scramjet.client.fetch is not a function" bug.)
+// SharedWorker.
 async function ensureBareClient() {
     if (scramjet.client && typeof scramjet.client.fetch === "function") {
         return scramjet.client;
@@ -179,17 +203,15 @@ let resolveConfigReady;
 const configReadyPromise = new Promise(resolve => resolveConfigReady = resolve);
 
 // Ping a wisp server to check if it's responsive.
-// NOTE: ServiceWorkers have no WebSocket constructor in most browsers, so
-// probe the underlying host over HTTPS instead. Offline hosts reject; online
-// hosts resolve (possibly opaque with no-cors). This is only a liveness hint —
-// real failure counting still happens on fetch errors below.
+// ServiceWorkers have no WebSocket constructor in most browsers, so probe the
+// underlying host over HTTPS instead. This is only a liveness hint — real
+// failure counting still happens on fetch errors below.
 async function pingServer(url) {
     const start = Date.now();
     try {
         const httpsUrl = String(url)
             .replace(/^wss:\/\//i, "https://")
             .replace(/^ws:\/\//i, "http://");
-        // Strip the /wisp/ path — we just want the host to answer *something*.
         const probe = new URL(httpsUrl);
         probe.pathname = "/";
         probe.search = "";
@@ -208,11 +230,10 @@ async function pingServer(url) {
     }
 }
 
-// Update server health status from actual proxied traffic. Probe failures are
-// only hints and must not make a working server look broken.
+// Update server health status from actual proxied traffic.
 function updateServerHealth(url, success) {
     const health = serverHealth.get(url) || { consecutiveFailures: 0, successes: 0, lastSuccess: 0 };
-    
+
     if (success) {
         health.consecutiveFailures = 0;
         health.successes++;
@@ -220,18 +241,18 @@ function updateServerHealth(url, success) {
     } else {
         health.consecutiveFailures++;
     }
-    
+
     serverHealth.set(url, health);
     return health;
 }
 
 function switchToServer(url, latency = null) {
     if (url === wispConfig.wispurl) return;
-    
+
     console.log(`SW: Switching from ${wispConfig.wispurl} to ${url}`);
     wispConfig.wispurl = url;
     currentServerStartTime = Date.now();
-    
+
     // Notify all clients
     self.clients.matchAll().then(clients => {
         clients.forEach(client => {
@@ -278,6 +299,7 @@ async function proactiveServerCheck() {
 }
 
 self.addEventListener("message", ({ data }) => {
+    if (!data) return;
     if (data.type === "config") {
         if (data.wispurl) {
             if (data.wispurl !== wispConfig.wispurl && scramjet) {
@@ -339,9 +361,20 @@ self.addEventListener("fetch", (event) => {
             return new Response(new ArrayBuffer(0), { status: 204 });
         }
 
-        await scramjet.loadConfig();
+        try {
+            await scramjet.loadConfig();
+        } catch (err) {
+            console.error("SW: loadConfig failed:", err);
+            return fetch(event.request);
+        }
+
         if (scramjet.route(event)) {
-            return scramjet.fetch(event);
+            try {
+                return await scramjet.fetch(event);
+            } catch (err) {
+                console.error("SW: scramjet.fetch failed:", err);
+                return new Response("Scramjet error: " + String(err?.message || err), { status: 502 });
+            }
         }
         return fetch(event.request);
     })());
@@ -349,10 +382,16 @@ self.addEventListener("fetch", (event) => {
 
 scramjet.addEventListener("request", async (e) => {
     e.response = (async () => {
-        await configReadyPromise;
-
+        // Wait for config, but never hang forever (SW may have been restarted).
         if (!wispConfig.wispurl) {
-            return new Response("Wisp URL not configured", { status: 500 });
+            requestConfigFromClients();
+            await Promise.race([
+                configReadyPromise,
+                new Promise(r => setTimeout(r, 4000)),
+            ]);
+            if (!wispConfig.wispurl) {
+                wispConfig.wispurl = "wss://anura.pro/";
+            }
         }
 
         let bare;
@@ -438,10 +477,9 @@ scramjet.addEventListener("request", async (e) => {
         // Check if we should switch to a different server
         if (wispConfig.autoswitch && wispConfig.servers && wispConfig.servers.length > 1) {
             const currentHealth = serverHealth.get(wispConfig.wispurl);
-            
+
             // Only switch if server has been unstable for a while
             if (currentHealth && currentHealth.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-                // Find a working server that isn't the current one
                 for (const server of wispConfig.servers) {
                     if (server.url === wispConfig.wispurl) continue;
                     const serverH = serverHealth.get(server.url);
